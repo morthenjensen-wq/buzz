@@ -219,19 +219,19 @@ async fn is_owner_or_sibling(
 ///
 /// Coarse security policy applied before subscription rules. Both `OwnerOnly`
 /// and `Allowlist` accept the owner and same-owner siblings; `Allowlist`
-/// additionally accepts the explicit external pubkey list.
+/// additionally accepts the explicit external pubkey list, including in DMs.
 ///
 /// # DM hardening (`is_dm`)
 ///
 /// Clients auto-p-tag every DM participant, so in a DM *any* participant's
 /// message looks like a mention and would fire a turn. Combined with
 /// agent-initiated DMs (the agent can be asked to DM a third party), that
-/// turns `anyone`/`allowlist` modes into transitive access grants: whoever
-/// lands in a DM with the agent can prompt it. To close that hole, when
-/// `is_dm` is true only the owner and cryptographically verified same-owner
-/// siblings may fire a turn — the explicit allowlist and `anyone` mode do
-/// NOT apply inside DMs. `Nobody` still drops everything. Callers must
-/// resolve `is_dm` fail-closed: unknown channel type ⇒ treat as DM.
+/// turns `anyone` mode into a transitive access grant: whoever lands in a DM
+/// with the agent can prompt it. To close that hole, `Anyone` is narrowed in
+/// DMs to the owner and cryptographically verified same-owner siblings.
+/// `Allowlist` also admits deployment-owned, explicitly configured peer keys;
+/// unknown DM participants remain rejected. `Nobody` still drops everything.
+/// Callers must resolve `is_dm` fail-closed: unknown channel type ⇒ treat as DM.
 async fn author_allowed(
     respond_to: &RespondTo,
     allowlist: &HashSet<String>,
@@ -243,6 +243,7 @@ async fn author_allowed(
     if is_dm {
         return match respond_to {
             RespondTo::Nobody => false,
+            RespondTo::Allowlist if allowlist.contains(author) => true,
             _ => is_owner_or_sibling(author, owner_cache, rest_client).await,
         };
     }
@@ -255,6 +256,31 @@ async fn author_allowed(
                 || is_owner_or_sibling(author, owner_cache, rest_client).await
         }
     }
+}
+
+/// Apply the deployment-owned peer grant before the ordinary author policy.
+/// `Nobody` remains an absolute off switch.
+async fn inbound_author_allowed(
+    respond_to: &RespondTo,
+    allowlist: &HashSet<String>,
+    peer_allowlist: &HashSet<String>,
+    author: &str,
+    is_dm: bool,
+    owner_cache: &OwnerCache,
+    rest_client: &relay::RestClient,
+) -> bool {
+    if peer_allowlist.contains(author) && !matches!(respond_to, RespondTo::Nobody) {
+        return true;
+    }
+    author_allowed(
+        respond_to,
+        allowlist,
+        author,
+        is_dm,
+        owner_cache,
+        rest_client,
+    )
+    .await
 }
 
 /// Resolve whether `channel_id` is a DM, for the inbound author gate.
@@ -1868,6 +1894,57 @@ pub fn run() -> Result<()> {
     tokio_main()
 }
 
+/// Vinkel's channel bridge admits ordinary human messages, but peer agents
+/// need an explicit mention so one agent's result cannot wake every other
+/// agent in the channel. The peer registry is deployment-owned and contains
+/// public keys only; malformed values fail startup closed.
+fn peer_policy_from_env() -> Result<(HashSet<String>, u32)> {
+    let peers = std::env::var("BUZZ_ACP_PEER_ALLOWLIST").unwrap_or_default();
+    let max_peer_hops = std::env::var("BUZZ_ACP_MAX_PEER_HOPS").unwrap_or_else(|_| "4".to_string());
+    parse_peer_policy(&peers, &max_peer_hops)
+}
+
+fn parse_peer_policy(peers: &str, max_peer_hops: &str) -> Result<(HashSet<String>, u32)> {
+    let mut allowlist = HashSet::new();
+    for raw in peers.split(',').filter(|value| !value.trim().is_empty()) {
+        let value = raw.trim().to_ascii_lowercase();
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            anyhow::bail!("BUZZ_ACP_PEER_ALLOWLIST contains an invalid public key");
+        }
+        allowlist.insert(value);
+    }
+
+    let max_peer_hops = max_peer_hops
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("BUZZ_ACP_MAX_PEER_HOPS must be an integer"))?;
+    if !(1..=16).contains(&max_peer_hops) {
+        anyhow::bail!("BUZZ_ACP_MAX_PEER_HOPS must be between 1 and 16");
+    }
+
+    Ok((allowlist, max_peer_hops))
+}
+
+#[cfg(test)]
+mod peer_policy_tests {
+    use super::parse_peer_policy;
+
+    #[test]
+    fn peer_policy_normalizes_and_deduplicates_public_keys() {
+        let key = "AB".repeat(32);
+        let (peers, hops) = parse_peer_policy(&format!("{key},{key}"), "4").unwrap();
+        assert_eq!(peers.len(), 1);
+        assert!(peers.contains(&key.to_ascii_lowercase()));
+        assert_eq!(hops, 4);
+    }
+
+    #[test]
+    fn peer_policy_rejects_bad_keys_and_unbounded_hops() {
+        assert!(parse_peer_policy("not-a-key", "4").is_err());
+        assert!(parse_peer_policy(&"ab".repeat(32), "0").is_err());
+        assert!(parse_peer_policy(&"ab".repeat(32), "17").is_err());
+    }
+}
+
 #[tokio::main]
 async fn tokio_main() -> Result<()> {
     // Install the ring crypto provider for rustls (required for wss:// connections).
@@ -1914,6 +1991,14 @@ async fn tokio_main() -> Result<()> {
         .init();
 
     let mut config = Config::from_cli().map_err(|e| anyhow::anyhow!("configuration error: {e}"))?;
+    let (peer_allowlist, max_peer_hops) = peer_policy_from_env()?;
+    if !peer_allowlist.is_empty() {
+        tracing::info!(
+            peer_count = peer_allowlist.len(),
+            max_peer_hops,
+            "agent peer collaboration enabled"
+        );
+    }
 
     // ── Setup-mode early branch ───────────────────────────────────────────────
     //
@@ -2331,6 +2416,10 @@ async fn tokio_main() -> Result<()> {
     // Rotates at 1000 entries instead of clearing the entire set at 2000.
     let mut seen_membership_current: HashSet<String> = HashSet::new();
     let mut seen_membership_previous: HashSet<String> = HashSet::new();
+    // Consecutive accepted peer turns are bounded per channel. Any accepted
+    // human event resets the chain, making the guard independent for each
+    // human-requested collaboration.
+    let mut peer_hops_by_channel: HashMap<Uuid, u32> = HashMap::new();
 
     // Channels the agent has been removed from. When a checked-out agent is
     // returned to the pool, its sessions for these channels are stripped, and
@@ -2842,9 +2931,10 @@ async fn tokio_main() -> Result<()> {
                                 // exercised by non-owner authors inside DMs.
                                 let is_dm =
                                     is_dm_channel(buzz_event.channel_id, &ctx.channel_info).await;
-                                let allowed = author_allowed(
+                                let allowed = inbound_author_allowed(
                                     &config.respond_to,
                                     &config.respond_to_allowlist,
+                                    &peer_allowlist,
                                     &author,
                                     is_dm,
                                     &owner_cache,
@@ -2860,6 +2950,36 @@ async fn tokio_main() -> Result<()> {
                                         "inbound author gate — dropping event"
                                     );
                                     continue;
+                                }
+
+                                let is_peer = peer_allowlist.contains(&author);
+                                if is_peer
+                                    && !event_mentions_agent(&buzz_event.event, &pubkey_hex)
+                                {
+                                    tracing::debug!(
+                                        channel_id = %buzz_event.channel_id,
+                                        author = %author,
+                                        "peer event has no explicit agent mention — dropping"
+                                    );
+                                    continue;
+                                }
+
+                                if is_peer {
+                                    let peer_hops = peer_hops_by_channel
+                                        .entry(buzz_event.channel_id)
+                                        .or_insert(0);
+                                    if *peer_hops >= max_peer_hops {
+                                        tracing::warn!(
+                                            channel_id = %buzz_event.channel_id,
+                                            author = %author,
+                                            max_peer_hops,
+                                            "peer collaboration hop limit reached — dropping event"
+                                        );
+                                        continue;
+                                    }
+                                    *peer_hops += 1;
+                                } else {
+                                    peer_hops_by_channel.remove(&buzz_event.channel_id);
                                 }
                             }
 
@@ -5448,11 +5568,11 @@ mod author_gate_tests {
     // siblings fire turns.
 
     #[tokio::test]
-    async fn test_dm_rejects_allowlisted_external_pubkey() {
+    async fn test_dm_accepts_explicitly_allowlisted_pubkey() {
         let cache = cache_with_sibling();
         let allowlist = HashSet::from([EXTERNAL.to_string()]);
         assert!(
-            !author_allowed(
+            author_allowed(
                 &RespondTo::Allowlist,
                 &allowlist,
                 EXTERNAL,
@@ -5461,7 +5581,26 @@ mod author_gate_tests {
                 &dummy_rest_client()
             )
             .await,
-            "an allowlisted external pubkey must NOT fire a turn inside a DM"
+            "an explicitly allowlisted pubkey must fire a turn inside a DM"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dm_accepts_deployment_peer_under_owner_only() {
+        let cache = cache_with_sibling();
+        let peers = HashSet::from([EXTERNAL.to_string()]);
+        assert!(
+            inbound_author_allowed(
+                &RespondTo::OwnerOnly,
+                &HashSet::new(),
+                &peers,
+                EXTERNAL,
+                true,
+                &cache,
+                &dummy_rest_client(),
+            )
+            .await,
+            "a deployment-owned peer must reach the explicit mention gate inside a DM"
         );
     }
 
@@ -5646,7 +5785,7 @@ mod author_gate_tests {
         let discovered = relay::merge_discovered_channels(vec![id], &serde_json::json!([]));
         let channel_info = resolver(discovered);
         let owner_cache = cache_with_sibling();
-        let allowlist = HashSet::from([EXTERNAL.to_string()]);
+        let allowlist = HashSet::new();
 
         let is_dm = is_dm_channel(id, &channel_info).await;
         assert!(is_dm, "unknown startup metadata must fail closed as DM");
@@ -5660,7 +5799,7 @@ mod author_gate_tests {
                 &dummy_rest_client(),
             )
             .await,
-            "an external author must not pass when startup discovery omitted metadata"
+            "an unallowlisted external author must not pass when startup discovery omitted metadata"
         );
     }
 

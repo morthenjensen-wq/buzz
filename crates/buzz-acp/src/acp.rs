@@ -1082,7 +1082,7 @@ impl AcpClient {
     }
 
     /// Default timeout for non-prompt RPCs (initialize, session/new, etc.).
-    const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
     /// Send a JSON-RPC request and wait for the matching response.
     ///
@@ -1090,9 +1090,9 @@ impl AcpClient {
     /// then calls [`read_until_response`](Self::read_until_response).
     ///
     /// The write phase is bounded by `WRITE_TIMEOUT` (30s) and the read phase
-    /// by `REQUEST_TIMEOUT` (60s), so worst-case wall clock is ~90s. Non-prompt
-    /// RPCs like `initialize` and `session/new` should complete in seconds;
-    /// if they don't, the agent is likely stuck and we must not block forever.
+    /// by `REQUEST_TIMEOUT` (180s), so worst-case wall clock is ~210s. Some ACP
+    /// adapters perform authenticated provider discovery during `session/new`;
+    /// keep the request bounded while allowing that cold-start path to finish.
     async fn send_request(
         &mut self,
         method: &str,

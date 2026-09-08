@@ -1045,7 +1045,40 @@ pub async fn cmd_set_add_policy(client: &BuzzClient, policy: &str) -> Result<(),
         }
     }
 
-    let content = serde_json::json!({ "channel_add_policy": policy }).to_string();
+    let mut profile = serde_json::json!({
+        "channel_add_policy": policy,
+        "agent_type": "acp",
+        "capabilities": ["chat", "acp"],
+    });
+    if let Ok(display_name) = std::env::var("BUZZ_ACP_DISPLAY_NAME") {
+        let display_name = display_name.trim();
+        if !display_name.is_empty() {
+            profile["display_name"] = serde_json::Value::String(display_name.to_string());
+        }
+    }
+    if let Ok(respond_to) = std::env::var("BUZZ_ACP_RESPOND_TO") {
+        let respond_to = respond_to.trim();
+        if !respond_to.is_empty() {
+            profile["respond_to"] = serde_json::Value::String(respond_to.to_string());
+        }
+    }
+    for (env_name, field_name) in [
+        ("BUZZ_ACP_RESPOND_TO_ALLOWLIST", "respond_to_allowlist"),
+        ("BUZZ_ACP_CHANNELS", "channel_ids"),
+    ] {
+        if let Ok(raw) = std::env::var(env_name) {
+            let values: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !values.is_empty() {
+                profile[field_name] = serde_json::json!(values);
+            }
+        }
+    }
+    let content = profile.to_string();
     use nostr::{EventBuilder, Kind};
     let builder = EventBuilder::new(
         Kind::Custom(buzz_sdk::kind::KIND_AGENT_PROFILE as u16),

@@ -1199,6 +1199,22 @@ fn append_reply_instruction(s: &mut String, event_id: &str) {
     ));
 }
 
+/// Keep direct conversations flat and explicitly address the human recipient.
+///
+/// Buzz mobile clients can fail to surface valid NIP-10 replies inside DMs.
+/// A top-level DM remains visible across clients, while the explicit p-tag
+/// drives Inbox and push routing without adding visible @-text to the message.
+fn append_dm_reply_instruction(s: &mut String, human_sender_pubkey: Option<&str>) {
+    let mention_flag = human_sender_pubkey
+        .map(|pubkey| format!(" and include `--mention {pubkey}`"))
+        .unwrap_or_default();
+    s.push_str(&format!(
+        "\nIMPORTANT: For ordinary replies in this direct conversation, send \
+         a top-level message without `--reply-to`{mention_flag}. This keeps the \
+         answer visible in Buzz mobile, Inbox, and push activity."
+    ));
+}
+
 /// Append a new-thread reply instruction for a human-facing top-level mention.
 ///
 /// The triggering mention has no thread tags, so the agent's reply becomes the
@@ -1323,6 +1339,7 @@ fn format_context_hints(
     has_conversation_context: bool,
     conversation_context_had_delivered_events: bool,
     reply_anchor: Option<&str>,
+    human_sender_pubkey: Option<&str>,
 ) -> String {
     let channel_display = match channel_info {
         Some(ci) => format!("{} (#{channel_id})", ci.name),
@@ -1362,10 +1379,8 @@ fn format_context_hints(
                     s.push_str(&format!("\nParent: {parent}"));
                 }
             }
-            if let Some(event_id) = reply_anchor {
-                append_reply_instruction(&mut s, event_id);
-            }
         }
+        append_dm_reply_instruction(&mut s, human_sender_pubkey);
         s
     } else if let Some(ref root) = thread_tags.root_event_id {
         let ctx_hint = if has_conversation_context {
@@ -1610,13 +1625,11 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
     //   - in a thread  → anchor to the thread ROOT (no depth-2 nesting)
     //   - top-level     → anchor to the triggering event (it becomes the root)
     // Agent↔agent turns get no forced anchor — deep nesting is intentional
-    // there. DMs are always 1:1 with a human, so they always anchor.
+    // there. DMs remain flat because threaded DM replies are not surfaced
+    // reliably by every Buzz client.
     let sender_pubkey = last_event.event.pubkey.to_hex();
     let reply_anchor = if is_dm {
-        thread_tags
-            .root_event_id
-            .is_some()
-            .then(|| last_event.event.id.to_hex())
+        None
     } else {
         resolve_reply_anchor(
             &sender_pubkey,
@@ -1633,6 +1646,7 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
         args.conversation_context.is_some(),
         args.conversation_context_had_delivered_events,
         reply_anchor.as_deref(),
+        is_dm.then_some(sender_pubkey.as_str()),
     ));
 
     // 3. Conversation context (thread or DM).
@@ -4295,6 +4309,7 @@ mod tests {
             vec![vec!["e".into(), root_id, "".into(), "reply".into()]],
         );
         let event_id = event.id.to_hex();
+        let sender_pubkey = event.pubkey.to_hex();
         let batch = FlushBatch {
             channel_id: ch,
             events: vec![BatchEvent {
@@ -4320,8 +4335,16 @@ mod tests {
         )
         .join("\n\n");
         assert!(
-            prompt.contains(&format!("--reply-to {event_id}")),
-            "DM thread reply should include reply instruction"
+            !prompt.contains(&format!("`--reply-to {event_id}")),
+            "DM replies should not create another thread"
+        );
+        assert!(
+            prompt.contains("send a top-level message without `--reply-to`"),
+            "DM replies should remain flat for cross-client visibility"
+        );
+        assert!(
+            prompt.contains(&format!("--mention {sender_pubkey}")),
+            "DM replies should explicitly address the human sender"
         );
     }
 
@@ -4384,8 +4407,8 @@ mod tests {
         )
         .join("\n\n");
         assert!(
-            !prompt.contains("--reply-to"),
-            "DM non-reply should NOT include reply instruction"
+            prompt.contains("send a top-level message without `--reply-to`"),
+            "DM non-reply should explicitly remain flat"
         );
     }
 
